@@ -164,6 +164,13 @@ func (r *AuthorizationModelReconciler) ReconcileAuthorizationModel(ctx context.C
 		}
 	}
 
+	// Publish the counts on every reconcile, including the no-op path: the
+	// limit alert has to see the merged count whether or not a write follows,
+	// and it is the only view of how close the next write is to the server's
+	// maxTypesPerAuthorizationModel.
+	authorizationModelTypes.WithLabelValues("current").Set(float64(len(currentAuthorizationModel.TypeDefinitions)))
+	authorizationModelTypes.WithLabelValues("merged").Set(float64(len(mergedAuthorizationModel.TypeDefinitions)))
+
 	// Compare using go-cmp with protocmp for proper protobuf comparison
 	if authorizationModelsEqual(currentAuthorizationModel, mergedAuthorizationModel) {
 		log.Info("Authorization model is already up to date, skipping write operation")
@@ -195,6 +202,11 @@ func (r *AuthorizationModelReconciler) ReconcileAuthorizationModel(ctx context.C
 	if err != nil {
 		return fmt.Errorf("failed to reconcile authorization model: %w", err)
 	}
+
+	// OpenFGA now holds the merged model. Update current here rather than
+	// waiting for the next reconcile, which may not come until a resource
+	// changes, so current and merged only differ while a write is failing.
+	authorizationModelTypes.WithLabelValues("current").Set(float64(len(mergedAuthorizationModel.TypeDefinitions)))
 
 	if r.K8sClient != nil && r.Namespace != "" && writeResp.GetAuthorizationModelId() != "" {
 		if cmErr := r.writeModelIDToConfigMap(ctx, writeResp.GetAuthorizationModelId()); cmErr != nil {

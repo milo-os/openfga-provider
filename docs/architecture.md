@@ -204,6 +204,12 @@ authorization][kube-authz] documentation for more information.
 
 - Exposes [controller-runtime metrics] via Prometheus to provide visibility on
   controllers and webhook requests
+- Reports `openfga_authorization_model_types{state="current"|"merged"}`, the
+  number of type definitions in the model OpenFGA serves and in the model the
+  next write would send. OpenFGA rejects a write whose type count exceeds its
+  `maxTypesPerAuthorizationModel`, so the merged count is the headroom left
+  before policy bindings stop applying. A successful write sets both to the
+  same value, so `merged` stays above `current` only while writes are failing.
 
 [controller-runtime metrics]:
     https://book.kubebuilder.io/reference/metrics-reference
