@@ -31,6 +31,9 @@ type PolicyReconciler struct {
 	ModelIDProvider ModelIDProvider
 	// TargetGuard, when set, runs before a write that adds tuples. Optional.
 	TargetGuard TargetGuard
+	// ModelRelations lets a binding's grants wait for a model that is behind.
+	// Without it, a permission the model lacks fails the whole write. Optional.
+	ModelRelations *ModelRelations
 }
 
 // TargetGuard says whether a binding's target may take new tuples: "" when it
@@ -206,6 +209,15 @@ func (r *PolicyReconciler) reconcilePolicy(ctx context.Context, binding iamdatum
 		return nil
 	}
 
+	if len(added) > 0 && r.ModelRelations != nil {
+		behind, err := r.resourcesModelIsBehindOn(ctx)
+		if err != nil {
+			return err
+		}
+		if len(behind) > 0 {
+			return r.writeAheadOfModel(ctx, writeReq, added, behind)
+		}
+	}
 	return r.writeGuarded(ctx, writeReq, added)
 }
 

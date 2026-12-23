@@ -108,6 +108,8 @@ type PolicyBindingReconciler struct {
 	// Locks is the pool the Project and Organization controllers share: a
 	// binding's write onto a Project or an Organization takes its target's lock.
 	Locks *ObjectLocks
+
+	modelRelations openfga.ModelRelations
 }
 
 // Reconcile is the core reconciliation loop for PolicyBinding resources. It is called by the controller-runtime when a
@@ -133,6 +135,7 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Store the current generation of the PolicyBinding. This will be used when updating the status to indicate which
 	// version of the spec the status reflects.
 	currentGeneration := policyBinding.Generation
+	specChanged := policyBinding.Status.ObservedGeneration != currentGeneration
 
 	// Finalize the policy binding to ensure any resources created for the policy binding in OpenFGA are cleaned up when
 	// the policy binding is deleted.
@@ -161,6 +164,7 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if !isValid {
+		meta.RemoveStatusCondition(&policyBinding.Status.Conditions, ConditionTypeWaitingForModel)
 		if r.EnableSubresourceAuthorization {
 			// Registration removal must also remove previously programmed tuples;
 			// otherwise recreating the registration can resurrect a stale grant.
@@ -195,6 +199,7 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, fmt.Errorf("failed to validate subjects: %w", err)
 	}
 	if !isValid {
+		meta.RemoveStatusCondition(&policyBinding.Status.Conditions, ConditionTypeWaitingForModel)
 		// Subject validation failed cleanly (e.g., a subject not found, UID mismatch). reconcileSubjectValidation has set
 		// SubjectValid=False and updated status. Set Ready condition to False and stop reconciliation.
 		meta.SetStatusCondition(&policyBinding.Status.Conditions, metav1.Condition{
@@ -223,7 +228,7 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Reconcile with OpenFGA. This creates/updates/deletes tuples in OpenFGA based on the PolicyBinding. This step also
 	// implicitly validates the RoleRef by attempting to use the role.
-	ctrlResult, err := r.reconcileOpenFGAPolicy(ctx, policyBinding, oldStatus, currentGeneration)
+	ctrlResult, err := r.reconcileOpenFGAPolicy(ctx, policyBinding, oldStatus, currentGeneration, specChanged)
 	if err != nil {
 		return ctrlResult, fmt.Errorf("failed to reconcile OpenFGA policy: %w", err)
 	}
@@ -446,7 +451,7 @@ func (r *PolicyBindingReconciler) reconcileSubjectValidation(ctx context.Context
 // If `ReconcilePolicy` is successful, it implies that the referenced Role was valid (found and usable). In this case,
 // `ConditionTypeRoleValid` is set to True. The main "Ready" condition will be set to True by the calling Reconcile
 // function.
-func (r *PolicyBindingReconciler) reconcileOpenFGAPolicy(ctx context.Context, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding, oldStatus *iamdatumapiscomv1alpha1.PolicyBindingStatus, currentGeneration int64) (ctrl.Result, error) {
+func (r *PolicyBindingReconciler) reconcileOpenFGAPolicy(ctx context.Context, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding, oldStatus *iamdatumapiscomv1alpha1.PolicyBindingStatus, currentGeneration int64, specChanged bool) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
 	policyReconciler := openfga.PolicyReconciler{
 		EnableSubresourceAuthorization: r.EnableSubresourceAuthorization,
@@ -455,9 +460,17 @@ func (r *PolicyBindingReconciler) reconcileOpenFGAPolicy(ctx context.Context, po
 		K8sClient:                      r.Client,
 		ModelIDProvider:                r.ModelIDProvider,
 		TargetGuard:                    r.targetGuard(policyBinding),
+		ModelRelations:                 &r.modelRelations,
 	}
 
-	if err := r.reconcilePolicyLocked(ctx, &policyReconciler, policyBinding); err != nil {
+	err := r.reconcilePolicyLocked(ctx, &policyReconciler, policyBinding)
+	var behind *openfga.ModelBehindError
+	if errors.As(err, &behind) {
+		log.Info("Deferred some of the binding's permissions", "reason", behind.Error())
+		return r.waitForModel(ctx, policyBinding, oldStatus, currentGeneration, specChanged, behind)
+	}
+	meta.RemoveStatusCondition(&policyBinding.Status.Conditions, ConditionTypeWaitingForModel)
+	if err != nil {
 		var notHeld *openfga.TargetNotHeldError
 		if errors.As(err, &notHeld) {
 			log.Info("Deferred the binding's write", "reason", err.Error())
@@ -869,6 +882,10 @@ func (r *PolicyBindingReconciler) enqueuePolicyBindingsForProtectedResourceChang
 	return requests
 }
 
+func (r *PolicyBindingReconciler) protectedResourceHandler() handler.EventHandler {
+	return lowPriority(handler.EnqueueRequestsFromMapFunc(r.enqueuePolicyBindingsForProtectedResourceChange))
+}
+
 // enqueuePolicyBindingsForRoleChange is a handler that enqueues PolicyBinding reconcile requests when a Role changes.
 // This is because changes to a Role (e.g., its permissions) can affect the authorization policy derived from
 // PolicyBindings that reference that Role.
@@ -968,7 +985,7 @@ func (r *PolicyBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Watch for changes to ProtectedResource CRs and enqueue PolicyBindings that might be affected.
 	controllerBuilder.Watches(
 		&iamdatumapiscomv1alpha1.ProtectedResource{},
-		handler.EnqueueRequestsFromMapFunc(r.enqueuePolicyBindingsForProtectedResourceChange),
+		r.protectedResourceHandler(),
 		builder.WithPredicates(predicate.GenerationChangedPredicate{}),
 	)
 
