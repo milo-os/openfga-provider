@@ -41,6 +41,8 @@ type modelWorld struct {
 	modelID    int
 	modelReads int
 	readErr    error
+	// refuseStatus fails the binding's nth status write from now.
+	refuseStatus int
 }
 
 func (w *modelWorld) GetModelID() string { return fmt.Sprintf("model-%d", w.modelID) }
@@ -71,10 +73,15 @@ func (s modelStore) ReadAuthorizationModels(context.Context, *openfgav1.ReadAuth
 
 func newModelWorld(t *testing.T) *modelWorld {
 	t.Helper()
-	w := &modelWorld{
-		gateWorld: newGateWorld(t, "Project", gateProject(resourceOwnerHierarchyFinalizer), interceptor.Funcs{}),
-		published: []string{viewerPerm, editPerm},
-	}
+	w := &modelWorld{published: []string{viewerPerm, editPerm}}
+	w.gateWorld = newGateWorld(t, "Project", gateProject(resourceOwnerHierarchyFinalizer), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if w.refuseStatus--; w.refuseStatus == 0 {
+				return errors.New("status write lost")
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
 	w.binding.FgaClient = modelStore{w.store, w}
 	w.binding.ModelIDProvider = w
 	w.binding.EnableSubresourceAuthorization = true
@@ -268,6 +275,28 @@ func TestChangedSpecIsUnknownWhileItWaits(t *testing.T) {
 	}
 }
 
+// The change must survive a lost status write or a restart.
+func TestChangedSpecIsUnknownAfterALostStatusWrite(t *testing.T) {
+	w := newModelWorld(t)
+	w.setProject(t, "get", "update", "restart")
+	w.setRole(t, restartPerm)
+	pb := w.getBinding(t)
+	pb.Generation++
+	require.NoError(t, w.client.Update(context.Background(), pb))
+
+	w.refuseStatus = 2
+	_, err := w.binding.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: bindingName, Namespace: bindingNS}})
+	require.ErrorContains(t, err, "status write lost")
+
+	_, ready := w.reconcileBinding(t)
+	require.Empty(t, w.granted())
+	require.Equal(t, metav1.ConditionUnknown, ready.Status)
+
+	w.publish(t)
+	_, ready = w.reconcileBinding(t)
+	require.Equal(t, metav1.ConditionTrue, ready.Status, ready.Message)
+}
+
 func TestBindingGoesNotReadyWhenTheModelNeverCatchesUp(t *testing.T) {
 	w := newModelWorld(t)
 	w.release(t)
@@ -370,6 +399,60 @@ func TestWaitEndsWhenTheSubjectIsGone(t *testing.T) {
 
 	require.Equal(t, metav1.ConditionFalse, ready.Status)
 	require.False(t, w.isWaiting(t))
+}
+
+func TestWaitEndsWhenTheTargetIsGone(t *testing.T) {
+	w := newModelWorld(t)
+	w.release(t)
+	_, _ = w.reconcileBinding(t)
+	pb := w.getBinding(t)
+	pb.Spec.ResourceSelector.ResourceRef.Name = "gone"
+	require.NoError(t, w.client.Update(context.Background(), pb))
+
+	_, ready := w.reconcileBinding(t)
+
+	require.Equal(t, metav1.ConditionFalse, ready.Status)
+	require.False(t, w.isWaiting(t))
+}
+
+// A revocation that fails must not pass for a wait.
+func TestFailedRevocationIsNotTakenForAWait(t *testing.T) {
+	w := newModelWorld(t)
+	w.setProject(t, "get", "update", "restart")
+	w.setRole(t, viewerPerm, restartPerm)
+	refuse := w.store.refuseWrite
+	w.store.refuseWrite = func(writes []*openfgav1.TupleKey) error {
+		if err := refuse(writes); err != nil {
+			return err
+		}
+		return errors.New("connection refused")
+	}
+
+	_, err := w.binding.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: bindingName, Namespace: bindingNS}})
+
+	require.ErrorContains(t, err, "connection refused")
+	require.False(t, w.isWaiting(t))
+}
+
+// The wait must not grant access on a target that is being deleted.
+func TestNoGrantOnADeletedTargetWhileTheModelIsBehind(t *testing.T) {
+	w := newModelWorld(t)
+	w.setRole(t, viewerPerm)
+	_, _ = w.reconcileBinding(t)
+	w.release(t)
+	w.startDeletion(t)
+
+	_, _ = w.reconcileBinding(t)
+
+	require.Equal(t, []string{viewerPerm}, w.granted())
+}
+
+// The retry must not step over the limit, or the failure is reported late.
+func TestModelRetryLandsOnTheLimit(t *testing.T) {
+	for _, waited := range []time.Duration{modelWaitLimit / 2, modelWaitLimit * 9 / 10, modelWaitLimit - time.Second} {
+		next := waited + modelRetryAfter(waited)
+		require.LessOrEqual(t, next, modelWaitLimit+2*time.Second, "waited %s", waited)
+	}
 }
 
 func TestModelRetryBacksOff(t *testing.T) {

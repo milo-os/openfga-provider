@@ -220,8 +220,9 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// At this juncture, both ResourceSelector and all Subjects have been successfully validated. Their respective conditions
 	// (TargetValid=True, SubjectValid=True) have been set in memory by their validation functions. We need to persist
-	// these positive statuses before proceeding to the OpenFGA reconciliation, which is an external call.
-	if err := r.updatePolicyBindingStatus(ctx, policyBinding, oldStatus, currentGeneration); err != nil {
+	// these positive statuses before proceeding to the OpenFGA reconciliation, which is an external call. The new
+	// generation is recorded only with the outcome: Ready still describes the old spec.
+	if err := r.updatePolicyBindingStatus(ctx, policyBinding, oldStatus, oldStatus.ObservedGeneration); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to update PolicyBinding status after successful validations before OpenFGA reconciliation: %w", err)
 	}
 	oldStatus = policyBinding.Status.DeepCopy()

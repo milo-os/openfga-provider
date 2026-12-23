@@ -73,9 +73,14 @@ func (r *PolicyBindingReconciler) waitForModel(ctx context.Context, policyBindin
 
 // modelRetryAfter doubles the time waited so far, so a model that stays stuck
 // does not fill the queue with retries. Up to 20% jitter spreads a burst out.
+// A retry never steps over modelWaitLimit, so the failure is reported on time.
 func modelRetryAfter(waited time.Duration) time.Duration {
 	d := min(max(waited, minModelWait), maxModelWait)
-	return d + rand.N(d/5)
+	d += rand.N(d / 5)
+	if waited < modelWaitLimit {
+		d = min(d, modelWaitLimit-waited+time.Second)
+	}
+	return d
 }
 
 // lowPriority enqueues everything h enqueues behind normal events.
