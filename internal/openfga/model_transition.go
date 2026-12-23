@@ -63,30 +63,40 @@ func mayBeModelTransition(request *openfgav1.WriteRequest, err error) bool {
 	return request.GetAuthorizationModelId() != "" &&
 		len(request.GetWrites().GetTupleKeys()) > 0 &&
 		request.GetDeletes() == nil &&
-		strings.Contains(err.Error(), "Invalid tuple")
+		isInvalidTuple(err)
+}
+
+func isInvalidTuple(err error) bool {
+	return strings.Contains(err.Error(), "Invalid tuple")
 }
 
 func modelSupportsTupleWrites(model *openfgav1.AuthorizationModel, tupleKeys []*openfgav1.TupleKey) bool {
-	if model == nil {
-		return false
+	relations := relationsByType(model)
+	for _, tupleKey := range tupleKeys {
+		if !definesRelation(relations, tupleKey) {
+			return false
+		}
 	}
-	relationsByType := make(map[string]map[string]struct{}, len(model.GetTypeDefinitions()))
+	return true
+}
+
+func relationsByType(model *openfgav1.AuthorizationModel) map[string]map[string]struct{} {
+	byType := make(map[string]map[string]struct{}, len(model.GetTypeDefinitions()))
 	for _, typeDefinition := range model.GetTypeDefinitions() {
 		relations := make(map[string]struct{}, len(typeDefinition.GetRelations()))
 		for relation := range typeDefinition.GetRelations() {
 			relations[relation] = struct{}{}
 		}
-		relationsByType[typeDefinition.GetType()] = relations
+		byType[typeDefinition.GetType()] = relations
 	}
+	return byType
+}
 
-	for _, tupleKey := range tupleKeys {
-		objectType, _, found := strings.Cut(tupleKey.GetObject(), ":")
-		if !found {
-			return false
-		}
-		if _, found := relationsByType[objectType][tupleKey.GetRelation()]; !found {
-			return false
-		}
+func definesRelation(relations map[string]map[string]struct{}, tupleKey *openfgav1.TupleKey) bool {
+	objectType, _, found := strings.Cut(tupleKey.GetObject(), ":")
+	if !found {
+		return false
 	}
-	return true
+	_, found = relations[objectType][tupleKey.GetRelation()]
+	return found
 }

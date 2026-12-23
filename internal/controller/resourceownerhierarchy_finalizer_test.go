@@ -52,6 +52,8 @@ type fgaTupleStore struct {
 	beforeWrite  func(*fgaTupleStore)
 	beforeDelete func(*fgaTupleStore)
 	afterWrite   func(*fgaTupleStore)
+	// refuseWrite rejects a write by the tuples it adds, as a model does.
+	refuseWrite func([]*openfgav1.TupleKey) error
 }
 
 func (s *fgaTupleStore) Read(_ context.Context, in *openfgav1.ReadRequest, _ ...grpc.CallOption) (*openfgav1.ReadResponse, error) {
@@ -99,6 +101,11 @@ func (s *fgaTupleStore) Write(_ context.Context, in *openfgav1.WriteRequest, _ .
 	}
 	if len(in.GetDeletes().GetTupleKeys()) > 0 && s.beforeDelete != nil {
 		s.beforeDelete(s)
+	}
+	if s.refuseWrite != nil {
+		if err := s.refuseWrite(writes); err != nil {
+			return nil, err
+		}
 	}
 	if err := s.apply(in.GetDeletes(), writes); err != nil {
 		return nil, err
