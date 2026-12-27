@@ -21,11 +21,11 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/finalizer"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -96,6 +96,7 @@ type PolicyBindingReconciler struct {
 	client.Client
 	Scheme        *runtime.Scheme
 	RESTMapper    meta.RESTMapper
+	Discovery     discovery.ServerResourcesInterface
 	FgaClient     openfgav1.OpenFGAServiceClient
 	StoreID       string
 	Finalizers    finalizer.Finalizers
@@ -278,7 +279,10 @@ func (r *PolicyBindingReconciler) validateResourceRef(ctx context.Context, polic
 		var errMsg string
 		var reason string
 
-		if kindNotServed(err) {
+		if meta.IsNoMatchError(err) {
+			if confirmErr := r.confirmNotServed(schema.GroupKind{Group: resourceRef.APIGroup, Kind: resourceRef.Kind}); confirmErr != nil {
+				return false, false, confirmErr
+			}
 			errMsg = fmt.Sprintf("Target Kind '%s' in group '%s' not recognized by the API server.", resourceRef.Kind, resourceRef.APIGroup)
 			reason = "TargetKindNotRecognized"
 		} else if apierrors.IsNotFound(err) {
@@ -560,16 +564,29 @@ func (r *PolicyBindingReconciler) targetProblem(ctx context.Context, binding iam
 	return meta.FindStatusCondition(checked.Status.Conditions, ConditionTypeTargetValid).Reason, nil
 }
 
-func kindNotServed(err error) bool {
-	var failed *apiutil.ErrResourceDiscoveryFailed
-	if errors.As(err, &failed) {
-		for _, cause := range *failed {
-			if !apierrors.IsNotFound(cause) && !meta.IsNoMatchError(cause) {
-				return false
+func (r *PolicyBindingReconciler) confirmNotServed(gk schema.GroupKind) error {
+	if r.Discovery == nil {
+		return fmt.Errorf("no discovery client is configured to confirm that %s is not served", gk)
+	}
+	_, lists, err := r.Discovery.ServerGroupsAndResources()
+	if err != nil {
+		return fmt.Errorf("failed to confirm that %s is not served: %w", gk, err)
+	}
+	if len(lists) == 0 {
+		return fmt.Errorf("failed to confirm that %s is not served: discovery returned no resources", gk)
+	}
+	for _, list := range lists {
+		gv, err := schema.ParseGroupVersion(list.GroupVersion)
+		if err != nil {
+			return fmt.Errorf("failed to confirm that %s is not served: %w", gk, err)
+		}
+		for _, resource := range list.APIResources {
+			if gv.Group == gk.Group && resource.Kind == gk.Kind {
+				return fmt.Errorf("%s is served but not mapped yet", gk)
 			}
 		}
 	}
-	return meta.IsNoMatchError(err)
+	return nil
 }
 
 func (r *PolicyBindingReconciler) lockTarget(policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) (func(), error) {
@@ -990,6 +1007,13 @@ func (r *PolicyBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
+	}
+	if r.Discovery == nil {
+		discoveryClient, err := discovery.NewDiscoveryClientForConfigAndClient(mgr.GetConfig(), mgr.GetHTTPClient())
+		if err != nil {
+			return fmt.Errorf("create discovery client: %w", err)
+		}
+		r.Discovery = discoveryClient
 	}
 
 	if err := r.setupPolicyBindingIndexes(mgr); err != nil {

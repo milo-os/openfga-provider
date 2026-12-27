@@ -16,6 +16,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
@@ -262,24 +263,54 @@ func (m failingMapper) RESTMapping(schema.GroupKind, ...string) (*meta.RESTMappi
 	return nil, m.err
 }
 
-func TestDeleteWaitsWhenDiscoveryPartlyFails(t *testing.T) {
+type servedKinds struct {
+	discovery.ServerResourcesInterface
+	lists []*metav1.APIResourceList
+	err   error
+}
+
+func (s servedKinds) ServerGroupsAndResources() ([]*metav1.APIGroup, []*metav1.APIResourceList, error) {
+	return nil, s.lists, s.err
+}
+
+func TestUnmappedTargetKindIsConfirmedByDiscovery(t *testing.T) {
 	gv := resourcemanagerv1alpha1.GroupVersion
-	noMatch := &meta.NoResourceMatchError{PartialResource: gv.WithResource("projects")}
-	partial := &apiutil.ErrResourceDiscoveryFailed{gv: noMatch, {Group: gv.Group, Version: "v1"}: errors.New("unavailable")}
-	absent := &apiutil.ErrResourceDiscoveryFailed{gv: noMatch}
-	inBothModes(t, func(t *testing.T, subresources bool) {
-		w := identityWorld(t, subresources, interceptor.Funcs{})
-		require.NoError(t, w.settle(bindingName))
-		w.create(t, namedBinding("second", targetUID))
+	noKind := &meta.NoKindMatchError{GroupKind: gv.WithKind(projectKind).GroupKind(), SearchedVersions: []string{gv.Version}}
+	partial := &apiutil.ErrResourceDiscoveryFailed{
+		gv:                               &meta.NoResourceMatchError{PartialResource: gv.WithResource("projects")},
+		{Group: gv.Group, Version: "v1"}: errors.New("unavailable"),
+	}
+	others := []*metav1.APIResourceList{{GroupVersion: "v1", APIResources: []metav1.APIResource{{Kind: projectKind}}}}
+	served := append([]*metav1.APIResourceList{{GroupVersion: gv.String(), APIResources: []metav1.APIResource{{Kind: projectKind}}}}, others...)
+	failed := &discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{gv: errors.New("stale")}}
+	for name, tc := range map[string]struct {
+		mapping   error
+		discovery discovery.ServerResourcesInterface
+	}{
+		"served, mapper is behind": {noKind, servedKinds{lists: served}},
+		"discovery incomplete":     {noKind, servedKinds{lists: others, err: failed}},
+		"discovery empty":          {noKind, servedKinds{}},
+		"no discovery client":      {noKind, nil},
+		"mapper partly failed":     {partial, servedKinds{lists: others, err: failed}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			inBothModes(t, func(t *testing.T, subresources bool) {
+				w := identityWorld(t, subresources, interceptor.Funcs{})
+				require.NoError(t, w.settle(bindingName))
+				w.create(t, namedBinding("second", targetUID))
 
-		w.binding.RESTMapper = failingMapper{err: partial}
-		require.Error(t, w.deleteBinding(t, bindingName))
-		require.True(t, w.allowed(viewerPerm))
+				w.binding.RESTMapper = failingMapper{err: tc.mapping}
+				w.binding.Discovery = tc.discovery
+				require.Error(t, w.deleteBinding(t, bindingName))
+				require.Error(t, w.settle("second"))
+				require.True(t, w.allowed(viewerPerm))
 
-		w.binding.RESTMapper = failingMapper{err: absent}
-		require.NoError(t, w.settle(bindingName))
-		require.False(t, w.allowed(viewerPerm))
-	})
+				w.binding.Discovery = servedKinds{lists: others}
+				require.NoError(t, w.settle(bindingName))
+				require.False(t, w.allowed(viewerPerm))
+			})
+		})
+	}
 }
 
 func TestBindingSettlesWhenItsTargetAppearsDuringADelete(t *testing.T) {
