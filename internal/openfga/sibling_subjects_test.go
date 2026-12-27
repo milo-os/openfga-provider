@@ -114,14 +114,14 @@ func TestDeletePolicyRevokesDespiteSiblingWithMismatchedGroupUID(t *testing.T) {
 	require.Equal(t, "SubjectValidationFailed", f.readyReason(t, "forged"))
 }
 
-func TestReconcilePolicyRevokesDespiteSiblingWithMissingSubject(t *testing.T) {
+func TestReconcilePolicyKeepsTupleAValidSubjectOfASiblingHas(t *testing.T) {
 	forged := siblingBinding("forged", "reader", iam.Subject{Kind: "User", Name: "alice", UID: "alice-id"})
 	forged.Spec.Subjects = append(forged.Spec.Subjects, iam.Subject{Kind: "Group", Name: "ghosts", Namespace: siblingNamespace, UID: "ghost-id"})
 	f := newSiblingFixture(t, forged)
 
 	require.NoError(t, f.reconciler.ReconcilePolicy(context.Background(), f.valid))
 
-	require.False(t, f.hasGet())
+	require.True(t, f.hasGet())
 }
 
 func TestReconcilePolicyKeepsTupleAValidSiblingNeeds(t *testing.T) {

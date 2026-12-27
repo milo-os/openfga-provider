@@ -12,6 +12,7 @@ import (
 	openfgav1 "github.com/openfga/api/proto/openfga/v1"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -410,6 +411,66 @@ func TestEditWaitsForTheRolesOfOtherBindings(t *testing.T) {
 				require.False(t, w.pending(t, "b"))
 				require.True(t, w.holds(userRef(bob), secondPerm))
 			})
+		}
+	})
+}
+
+func TestDeleteCompletesBesideABindingWhoseRoleIsNotReady(t *testing.T) {
+	inBothModes(t, func(t *testing.T, subresources bool) {
+		for name, unready := range map[string]func(*testing.T, *gateWorld){
+			"missing": func(t *testing.T, w *gateWorld) {
+				require.NoError(t, w.client.Delete(context.Background(), &iamdatumapiscomv1alpha1.Role{ObjectMeta: metav1.ObjectMeta{Name: secondRole, Namespace: bindingNS}}))
+			},
+			"not reconciled": func(t *testing.T, w *gateWorld) {
+				w.setRole(t, secondRole, func(role *iamdatumapiscomv1alpha1.Role) { role.Generation = 1 })
+			},
+			"degraded": func(t *testing.T, w *gateWorld) {
+				w.setRole(t, secondRole, func(role *iamdatumapiscomv1alpha1.Role) {
+					meta.SetStatusCondition(&role.Status.Conditions, metav1.Condition{Type: "Degraded", Status: metav1.ConditionTrue, Reason: "UnresolvedInheritedRoles"})
+				})
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				w := subjectsWorld(t, subresources)
+				w.create(t, bindingFor("b", "viewer", userSubject(alice), groupSubject(devs)), bindingFor("second", secondRole, userSubject(bob)))
+				require.NoError(t, w.settle("b"))
+				require.NoError(t, w.settle("second"))
+				w.edit(t, "b", userSubject(alice))
+				unready(t, w)
+
+				require.NoError(t, w.deleteEdited(t, "b"))
+
+				require.True(t, apierrors.IsNotFound(w.client.Get(context.Background(), types.NamespacedName{Name: "b", Namespace: bindingNS}, &iamdatumapiscomv1alpha1.PolicyBinding{})))
+				require.False(t, w.holds(userRef(alice), viewerPerm))
+				require.False(t, w.holds(groupRef(devs), viewerPerm))
+				require.True(t, w.holds(userRef(bob), viewerPerm))
+				require.True(t, w.holds(userRef(bob), secondPerm))
+			})
+		}
+	})
+}
+
+func TestDeleteKeepsWhatAValidSubjectOfAnotherBindingHas(t *testing.T) {
+	inBothModes(t, func(t *testing.T, subresources bool) {
+		for _, edited := range []bool{false, true} {
+			w := subjectsWorld(t, subresources)
+			w.create(t, bindingFor("b", "viewer", userSubject(alice), userSubject(bob)), bindingFor("second", secondRole, userSubject(bob), userSubject(carol)))
+			require.NoError(t, w.settle("b"))
+			require.NoError(t, w.client.Delete(context.Background(), &iamdatumapiscomv1alpha1.User{ObjectMeta: metav1.ObjectMeta{Name: carol}}))
+			require.NoError(t, w.settle("second"))
+			require.False(t, w.holds(userRef(bob), secondPerm))
+
+			remove := w.deleteBinding
+			if edited {
+				w.edit(t, "b", userSubject(bob))
+				remove = w.deleteEdited
+			}
+			require.NoError(t, remove(t, "b"))
+
+			require.False(t, w.holds(userRef(alice), viewerPerm))
+			require.True(t, w.holds(userRef(bob), viewerPerm))
+			require.False(t, w.holds(userRef(bob), secondPerm))
+			require.False(t, w.holds(userRef(carol), viewerPerm))
 		}
 	})
 }

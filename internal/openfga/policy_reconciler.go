@@ -310,7 +310,13 @@ func (r *PolicyReconciler) siblingDesiredTuples(
 		}
 		if mismatch != "" {
 			r.markSiblingNotReady(ctx, other, mismatch)
-			continue
+			other.Spec.Subjects, err = r.validSubjects(ctx, other)
+			if err != nil {
+				return nil, fmt.Errorf("failed to validate subjects of sibling binding %s/%s: %w", other.Namespace, other.Name, err)
+			}
+			if len(other.Spec.Subjects) == 0 {
+				continue
+			}
 		}
 
 		if other.Spec.RoleRef.Namespace == "" {

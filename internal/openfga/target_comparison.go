@@ -18,6 +18,7 @@ import (
 type targetGrants struct {
 	tuples         map[string]struct{}
 	undecidedUsers map[string]struct{}
+	deferredUsers  map[string]struct{}
 }
 
 func (g targetGrants) add(tuples []*openfgav1.TupleKey) {
@@ -56,6 +57,9 @@ func (r *PolicyReconciler) compareTarget(ctx context.Context, binding iamdatumap
 			undecided++
 			continue
 		}
+		if _, ok := granted.deferredUsers[t.GetUser()]; ok {
+			continue
+		}
 		outdated = append(outdated, t)
 	}
 	if err := r.removeCompared(ctx, binding.Spec.ResourceSelector, targetObject, outdated); err != nil {
@@ -68,19 +72,23 @@ func (r *PolicyReconciler) compareTarget(ctx context.Context, binding iamdatumap
 }
 
 func (r *PolicyReconciler) grantsOnTarget(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding, targetObject string, includeOwn bool) (targetGrants, error) {
-	granted := targetGrants{tuples: map[string]struct{}{}, undecidedUsers: map[string]struct{}{}}
+	granted := targetGrants{tuples: map[string]struct{}{}, undecidedUsers: map[string]struct{}{}, deferredUsers: map[string]struct{}{}}
 	validPerms, err := r.getHierarchicalPermissionsForSelector(ctx, binding.Spec.ResourceSelector)
 	if err != nil {
 		return granted, fmt.Errorf("failed to compute hierarchical permissions: %w", err)
 	}
 	if includeOwn {
-		if err := r.addGrants(ctx, binding, targetObject, validPerms, granted); err != nil {
+		if err := r.addGrants(ctx, binding, targetObject, validPerms, granted, granted.undecidedUsers); err != nil {
 			return granted, err
 		}
 	}
 	var bindings iamdatumapiscomv1alpha1.PolicyBindingList
 	if err := r.K8sClient.List(ctx, &bindings, client.MatchingFields{TargetObjectIndexField: targetObject}); err != nil {
 		return granted, fmt.Errorf("failed to list the target's PolicyBindings: %w", err)
+	}
+	usersWithoutARole := granted.undecidedUsers
+	if !includeOwn {
+		usersWithoutARole = granted.deferredUsers
 	}
 	targetProblem := r.targetProblems()
 	for _, other := range bindings.Items {
@@ -102,33 +110,42 @@ func (r *PolicyReconciler) grantsOnTarget(ctx context.Context, binding iamdatuma
 		if problem != "" {
 			continue
 		}
-		if err := r.addGrants(ctx, other, targetObject, validPerms, granted); err != nil {
+		if err := r.addGrants(ctx, other, targetObject, validPerms, granted, usersWithoutARole); err != nil {
 			return granted, err
 		}
 	}
 	return granted, nil
 }
 
-func (r *PolicyReconciler) addGrants(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding, targetObject string, validPerms map[string]struct{}, granted targetGrants) error {
+func (r *PolicyReconciler) addGrants(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding, targetObject string, validPerms map[string]struct{}, granted targetGrants, usersWithoutARole map[string]struct{}) error {
 	role, err := r.fetchRole(ctx, binding)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to fetch role for binding %s/%s: %w", binding.Namespace, binding.Name, err)
 	}
-	if err != nil || !roleReady(role) {
-		for _, subject := range binding.Spec.Subjects {
-			user, err := getTupleUser(subject)
-			if err != nil {
-				return fmt.Errorf("failed to identify a subject of binding %s/%s: %w", binding.Namespace, binding.Name, err)
-			}
-			granted.undecidedUsers[user] = struct{}{}
+	if err != nil {
+		return addUsers(binding, usersWithoutARole)
+	}
+	if !roleReady(role) {
+		if err := addUsers(binding, granted.undecidedUsers); err != nil {
+			return err
 		}
-		return nil
 	}
 	tuples, err := r.buildPermissionTuples(binding, role, targetObject, validPerms)
 	if err != nil {
 		return fmt.Errorf("failed to build permission tuples for binding %s/%s: %w", binding.Namespace, binding.Name, err)
 	}
 	granted.add(tuples)
+	return nil
+}
+
+func addUsers(binding iamdatumapiscomv1alpha1.PolicyBinding, users map[string]struct{}) error {
+	for _, subject := range binding.Spec.Subjects {
+		user, err := getTupleUser(subject)
+		if err != nil {
+			return fmt.Errorf("failed to identify a subject of binding %s/%s: %w", binding.Namespace, binding.Name, err)
+		}
+		users[user] = struct{}{}
+	}
 	return nil
 }
 
