@@ -31,7 +31,10 @@ type PolicyReconciler struct {
 	ModelIDProvider ModelIDProvider
 	// TargetGuard, when set, runs before a write that adds tuples. Optional.
 	TargetGuard TargetGuard
+	TargetCheck TargetCheck
 }
+
+type TargetCheck func(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) (string, error)
 
 // TargetGuard says whether a binding's target may take new tuples: "" when it
 // may, otherwise why not, in plain words.
@@ -258,6 +261,7 @@ func (r *PolicyReconciler) siblingDesiredTuples(
 		triggerSubjects[s.Kind+"/"+s.Name] = struct{}{}
 	}
 
+	targetProblem := r.targetProblems()
 	var desired []*openfgav1.TupleKey
 	for i := range siblingBindings.Items {
 		other := siblingBindings.Items[i]
@@ -291,6 +295,20 @@ func (r *PolicyReconciler) siblingDesiredTuples(
 			continue
 		}
 
+		if other.Spec.RoleRef.Namespace == "" {
+			continue
+		}
+
+		problem, err := targetProblem(ctx, other)
+		if err != nil {
+			return nil, fmt.Errorf("failed to validate target of sibling binding %s/%s: %w", other.Namespace, other.Name, err)
+		}
+		if problem != "" {
+			logf.FromContext(ctx).Info("Excluded sibling PolicyBinding whose target failed validation",
+				"sibling", other.Namespace+"/"+other.Name, "reason", problem)
+			continue
+		}
+
 		role, err := r.fetchRole(ctx, other)
 		if err != nil {
 			if apierrors.IsNotFound(err) {
@@ -306,6 +324,28 @@ func (r *PolicyReconciler) siblingDesiredTuples(
 	}
 
 	return desired, nil
+}
+
+func (r *PolicyReconciler) targetProblems() TargetCheck {
+	known := map[iamdatumapiscomv1alpha1.ResourceReference]string{}
+	return func(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) (string, error) {
+		if r.TargetCheck == nil {
+			return "", fmt.Errorf("no target check is configured")
+		}
+		var ref iamdatumapiscomv1alpha1.ResourceReference
+		if binding.Spec.ResourceSelector.ResourceRef != nil {
+			ref = *binding.Spec.ResourceSelector.ResourceRef
+		}
+		if problem, ok := known[ref]; ok {
+			return problem, nil
+		}
+		problem, err := r.TargetCheck(ctx, binding)
+		if err != nil {
+			return "", err
+		}
+		known[ref] = problem
+		return problem, nil
+	}
 }
 
 // fetchRole retrieves the Role referenced by the binding.

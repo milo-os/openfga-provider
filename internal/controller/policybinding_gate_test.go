@@ -64,7 +64,7 @@ func newGateWorld(t *testing.T, kind string, target client.Object, funcs interce
 	r := &PolicyBindingReconciler{Client: c, Scheme: s, RESTMapper: gateMapper(), FgaClient: store, StoreID: testStoreID,
 		Finalizers: finalizer.NewFinalizers(), Locks: locks}
 	require.NoError(t, r.Finalizers.Register(policyBindingFinalizerKey, &openFGAFinalizer{Client: c, fgaClient: store, storeID: testStoreID,
-		policyReconciler: &openfga.PolicyReconciler{StoreID: testStoreID, Client: store, K8sClient: c}}))
+		policyReconciler: r.policyReconciler()}))
 	h := &ResourceOwnerHierarchyReconciler{Client: c, FGAClient: store, FGAStoreID: testStoreID, validProjectParentGVKs: projectParentGVKs(),
 		Finalizers: finalizer.NewFinalizers(), Locks: locks}
 	require.NoError(t, h.Finalizers.Register(resourceOwnerHierarchyFinalizer, &ResourceOwnerHierarchyFinalizerLogic{Client: c, FGAClient: store, FGAStoreID: testStoreID}))
