@@ -2,6 +2,7 @@ package openfga
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,8 +31,10 @@ type PolicyReconciler struct {
 	// does not resolve the store's latest model on every call. Optional.
 	ModelIDProvider ModelIDProvider
 	// TargetGuard, when set, runs before a write that adds tuples. Optional.
-	TargetGuard TargetGuard
-	TargetCheck TargetCheck
+	TargetGuard   TargetGuard
+	TargetCheck   TargetCheck
+	CompareTarget bool
+	RemoveOnly    bool
 }
 
 type TargetCheck func(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) (string, error)
@@ -53,7 +56,12 @@ func (e *TargetNotHeldError) Error() string {
 // ReconcilePolicy ensures the correct tuples for a
 // PolicyBinding are present in the OpenFGA store.
 func (r *PolicyReconciler) ReconcilePolicy(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) error {
-	if err := r.reconcilePolicy(ctx, binding); err != nil {
+	err := r.reconcilePolicy(ctx, binding)
+	var notHeld *TargetNotHeldError
+	if err == nil || errors.As(err, &notHeld) {
+		err = errors.Join(err, r.compareTarget(ctx, binding, true))
+	}
+	if err != nil {
 		return fmt.Errorf("reconciliation failed: %w", err)
 	}
 	return nil
@@ -63,6 +71,13 @@ func (r *PolicyReconciler) ReconcilePolicy(ctx context.Context, binding iamdatum
 // PolicyBinding. Tuples that are also desired by another binding targeting the
 // same resource with overlapping subjects are preserved.
 func (r *PolicyReconciler) DeletePolicy(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) error {
+	if err := r.deletePolicy(ctx, binding); err != nil {
+		return err
+	}
+	return r.compareTarget(ctx, binding, false)
+}
+
+func (r *PolicyReconciler) deletePolicy(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) error {
 	log := logf.FromContext(ctx)
 
 	targetObject, err := r.getTargetObjectFromResourceSelector(binding.Spec.ResourceSelector)
@@ -160,6 +175,9 @@ func (r *PolicyReconciler) reconcilePolicy(ctx context.Context, binding iamdatum
 	}
 
 	added, removed := diffTuples(existingTuples, desired)
+	if r.RemoveOnly {
+		added = nil
+	}
 
 	// Filter removals: don't remove tuples that other overlapping bindings
 	// still need. This prevents clobbering permissions granted by sibling

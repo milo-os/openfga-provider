@@ -22,6 +22,14 @@ var authorizationModelTypes = prometheus.NewGaugeVec(
 	[]string{"state"},
 )
 
+var comparedTuplesRemoved = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "openfga_target_comparison_removed_tuples_total",
+		Help: "Permission tuples removed because no binding on their target grants them, by target kind.",
+	},
+	[]string{"target_kind"},
+)
+
 func init() {
-	ctrlmetrics.Registry.MustRegister(authorizationModelTypes)
+	ctrlmetrics.Registry.MustRegister(authorizationModelTypes, comparedTuplesRemoved)
 }
