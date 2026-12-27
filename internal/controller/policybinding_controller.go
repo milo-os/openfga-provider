@@ -569,7 +569,7 @@ func (r *PolicyBindingReconciler) confirmNotServed(gk schema.GroupKind) error {
 		return fmt.Errorf("no discovery client is configured to confirm that %s is not served", gk)
 	}
 	_, lists, err := r.Discovery.ServerGroupsAndResources()
-	if err != nil {
+	if err != nil && !onlyOtherGroupsFailed(err, gk.Group) {
 		return fmt.Errorf("failed to confirm that %s is not served: %w", gk, err)
 	}
 	if len(lists) == 0 {
@@ -587,6 +587,19 @@ func (r *PolicyBindingReconciler) confirmNotServed(gk schema.GroupKind) error {
 		}
 	}
 	return nil
+}
+
+func onlyOtherGroupsFailed(err error, group string) bool {
+	failed, ok := discovery.GroupDiscoveryFailedErrorGroups(err)
+	if !ok {
+		return false
+	}
+	for gv := range failed {
+		if gv.Group == group {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *PolicyBindingReconciler) lockTarget(policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) (func(), error) {

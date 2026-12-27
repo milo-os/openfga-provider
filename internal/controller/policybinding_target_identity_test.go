@@ -283,6 +283,7 @@ func TestUnmappedTargetKindIsConfirmedByDiscovery(t *testing.T) {
 	others := []*metav1.APIResourceList{{GroupVersion: "v1", APIResources: []metav1.APIResource{{Kind: projectKind}}}}
 	served := append([]*metav1.APIResourceList{{GroupVersion: gv.String(), APIResources: []metav1.APIResource{{Kind: projectKind}}}}, others...)
 	failed := &discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{gv: errors.New("stale")}}
+	otherFailed := &discovery.ErrGroupDiscoveryFailed{Groups: map[schema.GroupVersion]error{{Group: "other.example", Version: "v1"}: errors.New("stale")}}
 	for name, tc := range map[string]struct {
 		mapping   error
 		discovery discovery.ServerResourcesInterface
@@ -290,6 +291,7 @@ func TestUnmappedTargetKindIsConfirmedByDiscovery(t *testing.T) {
 		"served, mapper is behind": {noKind, servedKinds{lists: served}},
 		"discovery incomplete":     {noKind, servedKinds{lists: others, err: failed}},
 		"discovery empty":          {noKind, servedKinds{}},
+		"discovery unreachable":    {noKind, servedKinds{lists: others, err: errors.New("unavailable")}},
 		"no discovery client":      {noKind, nil},
 		"mapper partly failed":     {partial, servedKinds{lists: others, err: failed}},
 	} {
@@ -305,7 +307,7 @@ func TestUnmappedTargetKindIsConfirmedByDiscovery(t *testing.T) {
 				require.Error(t, w.settle("second"))
 				require.True(t, w.allowed(viewerPerm))
 
-				w.binding.Discovery = servedKinds{lists: others}
+				w.binding.Discovery = servedKinds{lists: others, err: otherFailed}
 				require.NoError(t, w.settle(bindingName))
 				require.False(t, w.allowed(viewerPerm))
 			})
