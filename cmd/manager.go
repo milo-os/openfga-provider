@@ -333,7 +333,7 @@ func runManager(
 
 	// One lock pool for the three reconcilers that write or clear tuples naming
 	// a Project or an Organization.
-	locks := controller.NewObjectLocks(0)
+	locks := controller.NewObjectLocks(256)
 	if err = (&controller.PolicyBindingReconciler{
 		EnableSubresourceAuthorization: enableSubresourceAuthorization,
 		Client:                         localMgr.GetClient(),

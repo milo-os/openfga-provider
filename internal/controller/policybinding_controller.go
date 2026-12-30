@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -57,6 +58,8 @@ const (
 	ReasonValidationFailed = "ValidationFailed"
 	// reasonWaitingForTarget is Ready's reason when a write waits for its target.
 	reasonWaitingForTarget = "WaitingForTarget"
+
+	conditionTypeSubjectsPending = "SubjectsPending"
 
 	// protectedResourceServiceKindIndexField indexes ProtectedResources by
 	// "<serviceRef.name>/<kind>"
@@ -95,6 +98,7 @@ type PolicyBindingReconciler struct {
 	client.Client
 	Scheme        *runtime.Scheme
 	RESTMapper    meta.RESTMapper
+	Discovery     discovery.ServerResourcesInterface
 	FgaClient     openfgav1.OpenFGAServiceClient
 	StoreID       string
 	Finalizers    finalizer.Finalizers
@@ -105,8 +109,8 @@ type PolicyBindingReconciler struct {
 	// MaxConcurrentReconciles controls PolicyBinding reconcile parallelism.
 	// When zero, defaultPolicyBindingMaxConcurrentReconciles is used.
 	MaxConcurrentReconciles int
-	// Locks is the pool the Project and Organization controllers share: a
-	// binding's write onto a Project or an Organization takes its target's lock.
+	// Locks is the pool the Project and Organization controllers share: every
+	// change to a binding's tuples takes its target's lock.
 	Locks *ObjectLocks
 }
 
@@ -133,10 +137,11 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	// Store the current generation of the PolicyBinding. This will be used when updating the status to indicate which
 	// version of the spec the status reflects.
 	currentGeneration := policyBinding.Generation
+	markEdited(policyBinding)
 
 	// Finalize the policy binding to ensure any resources created for the policy binding in OpenFGA are cleaned up when
 	// the policy binding is deleted.
-	finalizeResult, err := r.Finalizers.Finalize(ctx, policyBinding)
+	finalizeResult, err := r.finalize(ctx, policyBinding)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to finalize PolicyBinding: %w", err)
 	}
@@ -164,10 +169,10 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		if r.EnableSubresourceAuthorization {
 			// Registration removal must also remove previously programmed tuples;
 			// otherwise recreating the registration can resurrect a stale grant.
-			policyReconciler := openfga.PolicyReconciler{EnableSubresourceAuthorization: true, StoreID: r.StoreID, Client: r.FgaClient, K8sClient: r.Client, ModelIDProvider: r.ModelIDProvider}
-			if err := policyReconciler.DeletePolicy(ctx, *policyBinding); err != nil {
+			if err := r.deletePolicyLocked(ctx, policyBinding); err != nil {
 				return ctrl.Result{}, fmt.Errorf("failed to revoke invalid resource selector: %w", err)
 			}
+			meta.RemoveStatusCondition(&policyBinding.Status.Conditions, conditionTypeSubjectsPending)
 		}
 		// Resource selector validation failed cleanly. The reconcileResourceSelectorValidation function has set
 		// TargetValid=False and updated status. Set Ready condition to False and stop reconciliation.
@@ -195,6 +200,7 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, fmt.Errorf("failed to validate subjects: %w", err)
 	}
 	if !isValid {
+		removeErr := r.removeOutdated(ctx, policyBinding)
 		// Subject validation failed cleanly (e.g., a subject not found, UID mismatch). reconcileSubjectValidation has set
 		// SubjectValid=False and updated status. Set Ready condition to False and stop reconciliation.
 		meta.SetStatusCondition(&policyBinding.Status.Conditions, metav1.Condition{
@@ -207,6 +213,9 @@ func (r *PolicyBindingReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		// Attempt to update status with the Ready=False condition.
 		if err := r.updatePolicyBindingStatus(ctx, policyBinding, oldStatus, currentGeneration); err != nil {
 			return ctrl.Result{}, fmt.Errorf("failed to update PolicyBinding status after subject validation failure: %w", err)
+		}
+		if removeErr != nil {
+			return ctrl.Result{}, fmt.Errorf("failed to update the permissions of the valid subjects: %w", removeErr)
 		}
 		// Subjects are not watched either, so a subject that does not exist yet is retried with backoff for the same
 		// reason as a missing target.
@@ -279,6 +288,9 @@ func (r *PolicyBindingReconciler) validateResourceRef(ctx context.Context, polic
 		var reason string
 
 		if meta.IsNoMatchError(err) {
+			if confirmErr := r.confirmNotServed(schema.GroupKind{Group: resourceRef.APIGroup, Kind: resourceRef.Kind}); confirmErr != nil {
+				return false, false, confirmErr
+			}
 			errMsg = fmt.Sprintf("Target Kind '%s' in group '%s' not recognized by the API server.", resourceRef.Kind, resourceRef.APIGroup)
 			reason = "TargetKindNotRecognized"
 		} else if apierrors.IsNotFound(err) {
@@ -448,16 +460,9 @@ func (r *PolicyBindingReconciler) reconcileSubjectValidation(ctx context.Context
 // function.
 func (r *PolicyBindingReconciler) reconcileOpenFGAPolicy(ctx context.Context, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding, oldStatus *iamdatumapiscomv1alpha1.PolicyBindingStatus, currentGeneration int64) (ctrl.Result, error) {
 	log := logf.FromContext(ctx)
-	policyReconciler := openfga.PolicyReconciler{
-		EnableSubresourceAuthorization: r.EnableSubresourceAuthorization,
-		StoreID:                        r.StoreID,
-		Client:                         r.FgaClient,
-		K8sClient:                      r.Client,
-		ModelIDProvider:                r.ModelIDProvider,
-		TargetGuard:                    r.targetGuard(policyBinding),
-	}
+	policyReconciler := r.policyReconcilerFor(policyBinding)
 
-	if err := r.reconcilePolicyLocked(ctx, &policyReconciler, policyBinding); err != nil {
+	if err := r.reconcilePolicyLocked(ctx, policyReconciler, policyBinding); err != nil {
 		var notHeld *openfga.TargetNotHeldError
 		if errors.As(err, &notHeld) {
 			log.Info("Deferred the binding's write", "reason", err.Error())
@@ -495,6 +500,8 @@ func (r *PolicyBindingReconciler) reconcileOpenFGAPolicy(ctx context.Context, po
 		// Requeue because OpenFGA reconciliation failed.
 		return ctrl.Result{}, err
 	}
+
+	meta.RemoveStatusCondition(&policyBinding.Status.Conditions, conditionTypeSubjectsPending)
 
 	// If OpenFGA reconciliation was successful, it implies the RoleRef was valid (i.e., the role was found and usable by
 	// the OpenFGA policy reconciler). We set ConditionTypeRoleValid to True. This condition is set here because the
@@ -546,17 +553,151 @@ func (r *PolicyBindingReconciler) targetGuard(policyBinding *iamdatumapiscomv1al
 	}
 }
 
-// reconcilePolicyLocked reconciles the binding's tuples under its target's lock
-// when the target is guarded, so the target's finalizer cannot read and
-// release it between the check and the write.
-func (r *PolicyBindingReconciler) reconcilePolicyLocked(ctx context.Context, policyReconciler *openfga.PolicyReconciler, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) error {
-	if policyReconciler.TargetGuard != nil {
-		object, err := openfga.TargetObjectFromResourceSelector(policyBinding.Spec.ResourceSelector)
+func (r *PolicyBindingReconciler) policyReconciler() *openfga.PolicyReconciler {
+	return &openfga.PolicyReconciler{
+		EnableSubresourceAuthorization: r.EnableSubresourceAuthorization,
+		StoreID:                        r.StoreID,
+		Client:                         r.FgaClient,
+		K8sClient:                      r.Client,
+		ModelIDProvider:                r.ModelIDProvider,
+		TargetCheck:                    r.targetProblem,
+	}
+}
+
+func (r *PolicyBindingReconciler) policyReconcilerFor(policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) *openfga.PolicyReconciler {
+	policyReconciler := r.policyReconciler()
+	policyReconciler.TargetGuard = r.targetGuard(policyBinding)
+	policyReconciler.CompareTarget = subjectsPending(policyBinding)
+	return policyReconciler
+}
+
+func markEdited(policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) {
+	if policyBinding.DeletionTimestamp != nil || policyBinding.Generation <= 1 || policyBinding.Generation == policyBinding.Status.ObservedGeneration {
+		return
+	}
+	meta.SetStatusCondition(&policyBinding.Status.Conditions, metav1.Condition{
+		Type:               conditionTypeSubjectsPending,
+		Status:             metav1.ConditionTrue,
+		Reason:             "BindingEdited",
+		Message:            "Applying the latest subjects of the binding.",
+		ObservedGeneration: policyBinding.Generation,
+	})
+}
+
+func subjectsPending(policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) bool {
+	return meta.IsStatusConditionTrue(policyBinding.Status.Conditions, conditionTypeSubjectsPending) ||
+		policyBinding.DeletionTimestamp != nil && policyBinding.Generation > 2
+}
+
+func (r *PolicyBindingReconciler) removeOutdated(ctx context.Context, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) error {
+	narrowed := policyBinding.DeepCopy()
+	narrowed.Spec.Subjects = nil
+	for _, subject := range policyBinding.Spec.Subjects {
+		one := policyBinding.DeepCopy()
+		one.Spec.Subjects = []iamdatumapiscomv1alpha1.Subject{subject}
+		isValid, _, _, err := r.validatePolicyBindingSubjects(ctx, one, &one.Status, one.Generation)
 		if err != nil {
 			return err
 		}
-		defer r.Locks.Lock(object)()
+		if isValid {
+			narrowed.Spec.Subjects = append(narrowed.Spec.Subjects, subject)
+		}
 	}
+	policyReconciler := r.policyReconcilerFor(narrowed)
+	policyReconciler.RemoveOnly = true
+	if len(narrowed.Spec.Subjects) > 0 || policyReconciler.CompareTarget {
+		if err := r.reconcilePolicyLocked(ctx, policyReconciler, narrowed); err != nil {
+			return err
+		}
+	}
+	meta.RemoveStatusCondition(&policyBinding.Status.Conditions, conditionTypeSubjectsPending)
+	return nil
+}
+
+func (r *PolicyBindingReconciler) targetProblem(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) (string, error) {
+	checked := binding.DeepCopy()
+	isValid, _, err := r.reconcileResourceSelectorValidation(ctx, checked, &binding.Status, checked.Generation)
+	if err != nil || isValid {
+		return "", err
+	}
+	return meta.FindStatusCondition(checked.Status.Conditions, ConditionTypeTargetValid).Reason, nil
+}
+
+func (r *PolicyBindingReconciler) confirmNotServed(gk schema.GroupKind) error {
+	if r.Discovery == nil {
+		return fmt.Errorf("no discovery client is configured to confirm that %s is not served", gk)
+	}
+	_, lists, err := r.Discovery.ServerGroupsAndResources()
+	if err != nil && !onlyOtherGroupsFailed(err, gk.Group) {
+		return fmt.Errorf("failed to confirm that %s is not served: %w", gk, err)
+	}
+	if len(lists) == 0 {
+		return fmt.Errorf("failed to confirm that %s is not served: discovery returned no resources", gk)
+	}
+	for _, list := range lists {
+		gv, err := schema.ParseGroupVersion(list.GroupVersion)
+		if err != nil {
+			return fmt.Errorf("failed to confirm that %s is not served: %w", gk, err)
+		}
+		for _, resource := range list.APIResources {
+			if gv.Group == gk.Group && resource.Kind == gk.Kind {
+				return fmt.Errorf("%s is served but not mapped yet", gk)
+			}
+		}
+	}
+	return nil
+}
+
+func onlyOtherGroupsFailed(err error, group string) bool {
+	failed, ok := discovery.GroupDiscoveryFailedErrorGroups(err)
+	if !ok {
+		return false
+	}
+	for gv := range failed {
+		if gv.Group == group {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *PolicyBindingReconciler) lockTarget(policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) (func(), error) {
+	object, err := openfga.TargetObjectFromResourceSelector(policyBinding.Spec.ResourceSelector)
+	if err != nil {
+		return nil, err
+	}
+	return r.Locks.Lock(object), nil
+}
+
+func (r *PolicyBindingReconciler) finalize(ctx context.Context, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) (finalizer.Result, error) {
+	if policyBinding.GetDeletionTimestamp() != nil {
+		unlock, err := r.lockTarget(policyBinding)
+		if err != nil {
+			return finalizer.Result{}, err
+		}
+		defer unlock()
+	}
+	return r.Finalizers.Finalize(ctx, policyBinding)
+}
+
+func (r *PolicyBindingReconciler) deletePolicyLocked(ctx context.Context, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) error {
+	unlock, err := r.lockTarget(policyBinding)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return r.policyReconcilerFor(policyBinding).DeletePolicy(ctx, *policyBinding)
+}
+
+// reconcilePolicyLocked reconciles the binding's tuples under its target's
+// lock, so the target's finalizer cannot read and release it between the check
+// and the write.
+func (r *PolicyBindingReconciler) reconcilePolicyLocked(ctx context.Context, policyReconciler *openfga.PolicyReconciler, policyBinding *iamdatumapiscomv1alpha1.PolicyBinding) error {
+	unlock, err := r.lockTarget(policyBinding)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return policyReconciler.ReconcilePolicy(ctx, *policyBinding)
 }
 
@@ -817,7 +958,9 @@ func (f *openFGAFinalizer) Finalize(ctx context.Context, obj client.Object) (fin
 
 	log.Info("Finalizing PolicyBinding by calling openfga.PolicyReconciler.DeletePolicy", "policyBindingName", policyBinding.Name)
 
-	if err := f.policyReconciler.DeletePolicy(ctx, *policyBinding); err != nil {
+	policyReconciler := *f.policyReconciler
+	policyReconciler.CompareTarget = subjectsPending(policyBinding)
+	if err := policyReconciler.DeletePolicy(ctx, *policyBinding); err != nil {
 		return finalizer.Result{}, fmt.Errorf("failed to delete OpenFGA policy during finalization: %w", err)
 	}
 
@@ -939,6 +1082,13 @@ func (r *PolicyBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.RESTMapper == nil {
 		r.RESTMapper = mgr.GetRESTMapper()
 	}
+	if r.Discovery == nil {
+		discoveryClient, err := discovery.NewDiscoveryClientForConfigAndClient(mgr.GetConfig(), mgr.GetHTTPClient())
+		if err != nil {
+			return fmt.Errorf("create discovery client: %w", err)
+		}
+		r.Discovery = discoveryClient
+	}
 
 	if err := r.setupPolicyBindingIndexes(mgr); err != nil {
 		return err
@@ -947,16 +1097,10 @@ func (r *PolicyBindingReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Initialize finalizers
 	r.Finalizers = finalizer.NewFinalizers()
 	if err := r.Finalizers.Register(policyBindingFinalizerKey, &openFGAFinalizer{
-		Client:    r.Client,
-		fgaClient: r.FgaClient,
-		storeID:   r.StoreID,
-		policyReconciler: &openfga.PolicyReconciler{
-			EnableSubresourceAuthorization: r.EnableSubresourceAuthorization,
-			StoreID:                        r.StoreID,
-			Client:                         r.FgaClient,
-			K8sClient:                      r.Client,
-			ModelIDProvider:                r.ModelIDProvider,
-		},
+		Client:           r.Client,
+		fgaClient:        r.FgaClient,
+		storeID:          r.StoreID,
+		policyReconciler: r.policyReconciler(),
 	}); err != nil {
 		return fmt.Errorf("failed to register policy binding finalizer: %w", err)
 	}

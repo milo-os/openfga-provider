@@ -49,6 +49,8 @@ type siblingFixture struct {
 	object     string
 }
 
+func passTarget(context.Context, iam.PolicyBinding) (string, error) { return "", nil }
+
 func newSiblingFixture(t *testing.T, sibling *iam.PolicyBinding, extra ...client.Object) siblingFixture {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -71,7 +73,7 @@ func newSiblingFixture(t *testing.T, sibling *iam.PolicyBinding, extra ...client
 		h := HashPermission(p)
 		store.tuples[tupleID(user, h, object)] = &openfgav1.TupleKey{User: user, Relation: h, Object: object}
 	}
-	return siblingFixture{reconciler: PolicyReconciler{K8sClient: cli, Client: store}, cli: cli, store: store, valid: *valid, object: object}
+	return siblingFixture{reconciler: PolicyReconciler{K8sClient: cli, Client: store, TargetCheck: passTarget}, cli: cli, store: store, valid: *valid, object: object}
 }
 
 func (f siblingFixture) hasGet() bool {
@@ -112,14 +114,14 @@ func TestDeletePolicyRevokesDespiteSiblingWithMismatchedGroupUID(t *testing.T) {
 	require.Equal(t, "SubjectValidationFailed", f.readyReason(t, "forged"))
 }
 
-func TestReconcilePolicyRevokesDespiteSiblingWithMissingSubject(t *testing.T) {
+func TestReconcilePolicyKeepsTupleAValidSubjectOfASiblingHas(t *testing.T) {
 	forged := siblingBinding("forged", "reader", iam.Subject{Kind: "User", Name: "alice", UID: "alice-id"})
 	forged.Spec.Subjects = append(forged.Spec.Subjects, iam.Subject{Kind: "Group", Name: "ghosts", Namespace: siblingNamespace, UID: "ghost-id"})
 	f := newSiblingFixture(t, forged)
 
 	require.NoError(t, f.reconciler.ReconcilePolicy(context.Background(), f.valid))
 
-	require.False(t, f.hasGet())
+	require.True(t, f.hasGet())
 }
 
 func TestReconcilePolicyKeepsTupleAValidSiblingNeeds(t *testing.T) {

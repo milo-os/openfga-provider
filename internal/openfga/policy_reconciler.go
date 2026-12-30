@@ -2,6 +2,7 @@ package openfga
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -30,8 +31,13 @@ type PolicyReconciler struct {
 	// does not resolve the store's latest model on every call. Optional.
 	ModelIDProvider ModelIDProvider
 	// TargetGuard, when set, runs before a write that adds tuples. Optional.
-	TargetGuard TargetGuard
+	TargetGuard   TargetGuard
+	TargetCheck   TargetCheck
+	CompareTarget bool
+	RemoveOnly    bool
 }
+
+type TargetCheck func(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) (string, error)
 
 // TargetGuard says whether a binding's target may take new tuples: "" when it
 // may, otherwise why not, in plain words.
@@ -50,7 +56,12 @@ func (e *TargetNotHeldError) Error() string {
 // ReconcilePolicy ensures the correct tuples for a
 // PolicyBinding are present in the OpenFGA store.
 func (r *PolicyReconciler) ReconcilePolicy(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) error {
-	if err := r.reconcilePolicy(ctx, binding); err != nil {
+	err := r.reconcilePolicy(ctx, binding)
+	var notHeld *TargetNotHeldError
+	if err == nil || errors.As(err, &notHeld) {
+		err = errors.Join(err, r.compareTarget(ctx, binding, true))
+	}
+	if err != nil {
 		return fmt.Errorf("reconciliation failed: %w", err)
 	}
 	return nil
@@ -60,6 +71,13 @@ func (r *PolicyReconciler) ReconcilePolicy(ctx context.Context, binding iamdatum
 // PolicyBinding. Tuples that are also desired by another binding targeting the
 // same resource with overlapping subjects are preserved.
 func (r *PolicyReconciler) DeletePolicy(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) error {
+	if err := r.deletePolicy(ctx, binding); err != nil {
+		return err
+	}
+	return r.compareTarget(ctx, binding, false)
+}
+
+func (r *PolicyReconciler) deletePolicy(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) error {
 	log := logf.FromContext(ctx)
 
 	targetObject, err := r.getTargetObjectFromResourceSelector(binding.Spec.ResourceSelector)
@@ -157,6 +175,9 @@ func (r *PolicyReconciler) reconcilePolicy(ctx context.Context, binding iamdatum
 	}
 
 	added, removed := diffTuples(existingTuples, desired)
+	if r.RemoveOnly {
+		added = nil
+	}
 
 	// Filter removals: don't remove tuples that other overlapping bindings
 	// still need. This prevents clobbering permissions granted by sibling
@@ -258,6 +279,7 @@ func (r *PolicyReconciler) siblingDesiredTuples(
 		triggerSubjects[s.Kind+"/"+s.Name] = struct{}{}
 	}
 
+	targetProblem := r.targetProblems()
 	var desired []*openfgav1.TupleKey
 	for i := range siblingBindings.Items {
 		other := siblingBindings.Items[i]
@@ -288,6 +310,26 @@ func (r *PolicyReconciler) siblingDesiredTuples(
 		}
 		if mismatch != "" {
 			r.markSiblingNotReady(ctx, other, mismatch)
+			other.Spec.Subjects, err = r.validSubjects(ctx, other)
+			if err != nil {
+				return nil, fmt.Errorf("failed to validate subjects of sibling binding %s/%s: %w", other.Namespace, other.Name, err)
+			}
+			if len(other.Spec.Subjects) == 0 {
+				continue
+			}
+		}
+
+		if other.Spec.RoleRef.Namespace == "" {
+			continue
+		}
+
+		problem, err := targetProblem(ctx, other)
+		if err != nil {
+			return nil, fmt.Errorf("failed to validate target of sibling binding %s/%s: %w", other.Namespace, other.Name, err)
+		}
+		if problem != "" {
+			logf.FromContext(ctx).Info("Excluded sibling PolicyBinding whose target failed validation",
+				"sibling", other.Namespace+"/"+other.Name, "reason", problem)
 			continue
 		}
 
@@ -306,6 +348,28 @@ func (r *PolicyReconciler) siblingDesiredTuples(
 	}
 
 	return desired, nil
+}
+
+func (r *PolicyReconciler) targetProblems() TargetCheck {
+	known := map[iamdatumapiscomv1alpha1.ResourceReference]string{}
+	return func(ctx context.Context, binding iamdatumapiscomv1alpha1.PolicyBinding) (string, error) {
+		if r.TargetCheck == nil {
+			return "", fmt.Errorf("no target check is configured")
+		}
+		var ref iamdatumapiscomv1alpha1.ResourceReference
+		if binding.Spec.ResourceSelector.ResourceRef != nil {
+			ref = *binding.Spec.ResourceSelector.ResourceRef
+		}
+		if problem, ok := known[ref]; ok {
+			return problem, nil
+		}
+		problem, err := r.TargetCheck(ctx, binding)
+		if err != nil {
+			return "", err
+		}
+		known[ref] = problem
+		return problem, nil
+	}
 }
 
 // fetchRole retrieves the Role referenced by the binding.
