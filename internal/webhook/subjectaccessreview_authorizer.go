@@ -659,6 +659,9 @@ func (o *SubjectAccessReviewAuthorizer) notRegisteredReason(attributes authorize
 	if !attributes.IsResourceRequest() {
 		return reasonNonResourceRequest
 	}
+	if attributes.GetResource() == "" {
+		return reasonResourceNotNamed
+	}
 	if served, known := o.isResourceServed(attributes); known && !served {
 		return reasonResourceNotServed
 	}
