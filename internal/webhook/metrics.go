@@ -68,6 +68,7 @@ const (
 	reasonPermissionNotRegistered = "permission_not_registered"
 	reasonResourceNotServed       = "resource_not_served"
 	reasonNonResourceRequest      = "non_resource_request"
+	reasonResourceNotNamed        = "resource_not_named"
 )
 
 func init() {

@@ -248,6 +248,24 @@ func TestRefusalReasonSeparatesUnservedRequests(t *testing.T) {
 			reason:    reasonNonResourceRequest,
 		},
 		{
+			name:      "a verb and resource joined in the verb field",
+			discovery: served,
+			attrs:     authorizer.AttributesRecord{User: staff, ResourceRequest: true, APIVersion: "*", Verb: "create secrets"},
+			reason:    reasonResourceNotNamed,
+		},
+		{
+			name:      "no resource named while discovery is unavailable",
+			discovery: servedResources{err: errors.New("discovery down")},
+			attrs:     authorizer.AttributesRecord{User: staff, ResourceRequest: true, APIGroup: servedGroup, Verb: "get"},
+			reason:    reasonResourceNotNamed,
+		},
+		{
+			name:      "every resource requested by wildcard",
+			discovery: served,
+			attrs:     authorizer.AttributesRecord{User: staff, ResourceRequest: true, Resource: "*", Verb: "get"},
+			reason:    reasonPermissionNotRegistered,
+		},
+		{
 			name:      "a served core resource missing a verb",
 			discovery: served,
 			attrs:     authorizer.AttributesRecord{User: staff, ResourceRequest: true, APIVersion: "v1", Resource: servedCoreResource, Verb: "deletecollection"},
